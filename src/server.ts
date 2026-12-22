@@ -71,7 +71,15 @@ export interface AppDeps {
 }
 
 export function buildServer(deps: AppDeps): FastifyInstance {
-  const app = Fastify({ logger: true });
+  const app = Fastify({
+    logger: true,
+    // Some routes address a peer by a long-form `did:peer:4` DID in the path
+    // (`/identities/by-did/:did`, `/1.0/identifiers/:did`); those DIDs are
+    // ≈1–7 KB by design. The default `maxParamLength` (100) answered 414
+    // `FST_ERR_MAX_PARAM_LENGTH` for them — 12 KB clears the longest and stays
+    // under Node's 16 KB request-line ceiling.
+    maxParamLength: 12_000,
+  });
 
   // Load persisted HMAC secret for session tokens, or generate a new one.
   const hmacSecret = deps.hmacSecretHex
