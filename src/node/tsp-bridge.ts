@@ -76,13 +76,29 @@ import {
   tspSeal,
   tspOpen,
   peekEnvelope,
-  computeSaidDigest,
-} from '@p2p-trust-stack/core/tsp/v3/message.js';
-import { extractEd25519PublicKey, buildCleanPeer4FromDocument } from '@p2p-trust-stack/core/relationship/key-extract.js';
-import { verifyRfiDigest, verifyRfaDigests, verifySenderDocumentBinding } from '@p2p-trust-stack/core/relationship/handshake-verify.js';
-import { openConfidentialBody } from '@p2p-trust-stack/core/relationship/confidential-open.js';
+} from '@p2p-trust-stack/core/tsp/wire/message.js';
+import { computeSaidDigest } from '@p2p-trust-stack/core/tsp/wire/payload.js';
+import type {
+  PeekedEnvelope,
+  TspDigest,
+  TspEnvelope,
+  TspRfdPayload,
+  TspRfiPayload,
+  TspRfaPayload,
+  TspSealTarget,
+  Vid,
+} from '@p2p-trust-stack/core/tsp/wire/types.js';
+import {
+  extractEd25519PublicKey,
+  extractHybridKemPublicKey,
+  extractX25519PublicKey,
+  buildCleanPeer4FromDocument,
+} from '@p2p-trust-stack/core/relationship/key-extract.js';
+import { verifyRfiDigest, verifyRfaDigests } from '@p2p-trust-stack/core/relationship/handshake-verify.js';
+import { deriveContactDid, isLongFormPeer4 } from '@p2p-trust-stack/core/relationship/contact-did.js';
+import { resolveDidPeer4 } from '@p2p-trust-stack/core/did/resolve.js';
+import { verifyDidPeer4 } from '@p2p-trust-stack/core/did/verify.js';
 import type { DidDocument } from '@p2p-trust-stack/core/did/types.js';
-import type { TspRfiPayload, TspRfaPayload, Vid } from '@p2p-trust-stack/core/tsp/v3/types.js';
 
 // ---------------------------------------------------------------------------
 // Server VTA identity (set by startTspBridge)
@@ -117,31 +133,119 @@ interface ServerIdentity {
 
 let serverIdentity: ServerIdentity | null = null;
 
+/**
+ * The VID this server advertises on the wire — a long-form `did:peer:4` built
+ * from the server's OWN keys (`deriveContactDid`), not `realDid`.
+ *
+ * TSP 1.0 carries `VID_sndr` in the AAD and inside every self-addressing
+ * digest, so the value an agent seals to must be resolvable *and* must hash to
+ * the keys that sign the reply. `realDid` is a `did:scid:vh` whose resolution
+ * needs a network round trip to this very server; the contact VID resolves
+ * offline from the envelope itself. Agents therefore address the contact VID,
+ * and the reply must be sealed from it — using `realDid` here produced
+ * envelopes the agent could never open.
+ */
+let serverContactDid: string | null = null;
+
+/** The VID to put in `vidSender` (contact VID once booted, else the real DID). */
+function wireVid(): Vid {
+  return serverContactDid ?? serverIdentity!.realDid;
+}
+
+/** Every VID that addresses THIS server (addressee checks accept all of them). */
+function localVids(): Vid[] {
+  const vids = serverIdentity ? [serverIdentity.realDid] : [];
+  if (serverContactDid) vids.push(serverContactDid);
+  return vids;
+}
+
+/**
+ * The advertised contact VID, for the bootstrap registration payload and the
+ * OOBI this server hands out. Null until `startTspBridge` has run.
+ */
+export function getServerContactDid(): string | null {
+  return serverContactDid;
+}
+
+/**
+ * Sealing target for a peer, derived from its DID document.
+ *
+ * Prefers the hybrid KEM when the peer publishes one (and this server holds the
+ * matching pair is NOT required to seal — the hybrid key is the *peer's*), and
+ * falls back to the classical X25519 agreement key. Returns `undefined` when
+ * the document has neither, in which case the caller must send signed-only:
+ * sealing to nothing is not an option, and guessing a key would produce an
+ * envelope the peer cannot open.
+ */
+function sealTargetFor(document: DidDocument): TspSealTarget | undefined {
+  const kem = extractHybridKemPublicKey(document);
+  if (kem) return { recipientKemKey: kem };
+  const agreement = extractX25519PublicKey(document);
+  if (agreement) return { recipientAgreementKey: agreement };
+  return undefined;
+}
+
+/**
+ * Sealing target for an arbitrary peer VID, resolved offline.
+ *
+ * Only a long-form `did:peer:4` can be turned into keys without a lookup — it is
+ * self-certifying. Any other VID yields `undefined`, which makes the caller send
+ * signed-only rather than address a key it could not verify.
+ */
+export function sealingTargetForVid(vid: Vid): TspSealTarget | undefined {
+  if (!isLongFormPeer4(vid)) return undefined;
+  try {
+    return sealTargetFor(resolveDidPeer4(vid));
+  } catch {
+    return undefined;
+  }
+}
+
+/** This server's own decryption keys, for opening sealed inbound payloads. */
+function decryptionKeysFor(expectHybrid: boolean): {
+  agreementKeyPair?: { publicKey: Uint8Array; secretKey: Uint8Array };
+  hybridKemKeyPair?: { publicKey: Uint8Array; secretKey: Uint8Array };
+  expectHybrid?: boolean;
+} {
+  return {
+    agreementKeyPair: serverIdentity!.agreementKeyPair,
+    hybridKemKeyPair: serverIdentity!.hybridKemKeyPair,
+    expectHybrid,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Build RFA (mirrors RelationshipManager.buildRfa)
 // ---------------------------------------------------------------------------
 
-function buildRfa(params: {
-  localDid: Vid;
-  remoteDid: Vid;
-  localDidDocument: DidDocument;
-  rfiDigest: Uint8Array;
-  signingSecretKey: Uint8Array;
-}): { sealed: Uint8Array; replyDigest: Uint8Array } {
-  const { localDid, remoteDid, localDidDocument, rfiDigest, signingSecretKey } = params;
+async function buildRfa(params: {
+  /** The inviting agent's wire VID (envelope `VID_sndr`). */
+  remoteVid: Vid;
+  /** Its DID document, as resolved from that VID — the sealing target. */
+  remoteDocument: DidDocument;
+  /** The invite's self-addressing digest, copied verbatim (code included). */
+  rfiDigest: TspDigest;
+}): Promise<{ sealed: Uint8Array; replyDigest: TspDigest }> {
+  const { remoteVid, remoteDocument, rfiDigest } = params;
+  const localWireVid = wireVid();
+  const seal = sealTargetFor(remoteDocument);
 
-  // Self-addressing digest (spec 7.2.1): derived over the envelope + payload.
-  const replyDigest = computeSaidDigest('RFA', localDid, remoteDid, { requestDigest: rfiDigest });
+  // Self-addressing digest of this accept (§7.2.1). The digest covers the
+  // payload's OWN sender field: the real VID when sealed, NULL when signed-only.
+  const replyDigest = computeSaidDigest({
+    kind: 'RFA',
+    vidSender: localWireVid,
+    vidReceiver: remoteVid,
+    payloadVidSender: seal ? localWireVid : null,
+    requestDigest: rfiDigest,
+  });
 
-  const sealed = tspSeal({
-    vidSender: localDid,
-    vidReceiver: remoteDid,
-    payload: {
-      type: 'TSP_RFA',
-      digest: rfiDigest,
-      didDocument: localDidDocument,
-    },
-    signingSecretKey,
+  const sealed = await tspSeal({
+    vidSender: localWireVid,
+    vidReceiver: remoteVid,
+    payload: { type: 'TSP_RFA', digest: rfiDigest, replyDigest },
+    signingSecretKey: serverIdentity!.signingSecretKey,
+    seal,
   });
 
   return { sealed, replyDigest };
@@ -164,21 +268,26 @@ function buildRfa(params: {
 async function sendRfd(
   transport: Libp2pTransport,
   toAddr: TransportAddress,
-  remoteDid: Vid,
-  declinedDigest: Uint8Array | undefined,
+  remoteVid: Vid,
+  remoteDocument: DidDocument,
+  declinedDigest: TspDigest | undefined,
 ): Promise<void> {
   if (!serverIdentity || !declinedDigest) return;
   try {
-    const sealed = tspSeal({
-      vidSender: serverIdentity.realDid,
-      vidReceiver: remoteDid,
+    const sealed = await tspSeal({
+      vidSender: wireVid(),
+      vidReceiver: remoteVid,
       payload: { type: 'TSP_RFD', digest: declinedDigest },
       signingSecretKey: serverIdentity.signingSecretKey,
+      // An `XRFD` is a control message: §6.4 requires it sealed, exactly like
+      // the RFI/RFA pair. Sending it signed-only made the decline readable and,
+      // worse, unopenable by a receiver that only decrypts control traffic.
+      seal: sealTargetFor(remoteDocument),
     });
     await transport.send(sealed, toAddr);
     console.log(
-      `[tsp-bridge] → XRFD sent to ${remoteDid.slice(0, 24)}... ` +
-      `(declined=${Buffer.from(declinedDigest.subarray(0, 8)).toString('hex')})`,
+      `[tsp-bridge] → XRFD sent to ${remoteVid.slice(0, 24)}... ` +
+      `(declined=${Buffer.from(declinedDigest.bytes.subarray(0, 8)).toString('hex')})`,
     );
   } catch (err) {
     console.warn('[tsp-bridge] failed to send XRFD:', (err as Error)?.message ?? err);
@@ -197,6 +306,8 @@ async function processRfi(
   senderDidDocument: DidDocument,
   /** Sender VID from the signature-verified envelope (the digest covers this). */
   senderVid: Vid,
+  /** The VID the payload's OWN sender field carried (real VID, or NULL). */
+  payloadVidSender: Vid | null,
   /** Receiver VID from the signature-verified envelope (the addressee check). */
   receiverVid: Vid | null,
 ): Promise<void> {
@@ -208,26 +319,36 @@ async function processRfi(
   const resolver = new DsIdentityResolver(db);
   const store = new DsRelationshipStore(db, resolver);
 
-  // The DID document's `id` is the agent's authoritative DID (the v3 VID is the
-  // DID string). Derive the method from it rather than hardcoding did:peer:4,
-  // which no longer matches did:scid:vh agents and would leave the identity as
-  // an endpoint-less "TSP-bridge fake" stub that collides with the real VTA.
+  // The DID document's `id` is the agent's authoritative DID (the wire VID is a
+  // long-form did:peer:4 derived from its keys). Derive the method from it rather
+  // than hardcoding did:peer:4, which no longer matches did:scid:vh agents and
+  // would leave the identity as an endpoint-less "TSP-bridge fake" stub that
+  // collides with the real VTA.
   const realDid = senderDidDocument.id!;
   const realMethod = realDid.startsWith('did:scid:vh:') ? 'did:scid:vh' : 'did:peer:4';
 
-  console.log(`[tsp-bridge] ← TSP_RFI from ${realDid.slice(0, 24)}...`);
+  console.log(`[tsp-bridge] ← TSP_RFI from ${realDid.slice(0, 24)}... (vid ${senderVid.slice(0, 24)}...)`);
 
   // Verify the invite's self-addressing digest (spec 7.2.1) with the SAME shared
-  // helper the agent uses. These two responders had diverged — this side verified
-  // NOTHING, so a mis-addressed or tampered invite was accepted and answered,
-  // establishing a relationship the spec says must be refused. A failure is loud:
-  // it is declined with an XRFD so the agent fails fast with a correlation handle
-  // instead of timing out after 30 s.
+  // helper the agent uses. A failure is declined with an XRFD so the agent fails
+  // fast with a correlation handle instead of timing out after 30 s.
+  const rfiDigest = payload.digest;
+  if (!rfiDigest) {
+    console.warn(
+      `[tsp-bridge] REJECT invite from ${realDid.slice(0, 24)}...: no digest to verify — dropping`,
+    );
+    return;
+  }
+
+  // Verify the invite's self-addressing digest (spec 7.2.1) with the SAME shared
+  // helper the agent uses. A failure is declined with an XRFD so the agent fails
+  // fast with a correlation handle instead of timing out after 30 s.
   const rfiCheck = verifyRfiDigest({
     vidSender: senderVid,
-    localDid: serverIdentity.realDid,
+    localDid: wireVid(),
+    payloadVidSender,
     nonce: payload.nonce,
-    digest: payload.digest,
+    digest: rfiDigest,
     receiverVid,
   });
   if (!rfiCheck.ok) {
@@ -235,7 +356,7 @@ async function processRfi(
       `[tsp-bridge] REJECT ${rfiCheck.reason} (${rfiCheck.detail}) ` +
       `from=${realDid.slice(0, 24)}... → declining with XRFD`,
     );
-    await sendRfd(transport, fromAddr, realDid, payload.digest);
+    await sendRfd(transport, fromAddr, senderVid, senderDidDocument, rfiDigest);
     return;
   }
 
@@ -250,38 +371,46 @@ async function processRfi(
     peerId: fromAddr.peerId,
   });
 
-  // Upsert the inbound relationship record
-  await store.upsertInbound({
+  // Upsert the inbound relationship record. The verdict matters: when BOTH ends
+  // invited each other, only the lower digest survives (§7.2.2), and this side
+  // must then stay silent instead of sending a second accept.
+  const verdict = await store.upsertInbound({
     localDid: serverIdentity.realDid,
     localMethod: 'did:scid:vh',
     remoteDid: realDid,
     remoteMethod: realMethod,
     didDocument: senderDidDocument,
     remoteTransport: fromAddr,
-    rfiDigest: payload.digest!,
+    rfiDigest: rfiDigest.bytes,
+    rfiDigestCode: rfiDigest.code,
   });
+  if (verdict === 'rejected-lower-digest') {
+    console.log(
+      `[tsp-bridge] crossing invite: our digest sorts LOWER than ` +
+      `${realDid.slice(0, 24)}...'s — keeping ours, not answering`,
+    );
+    return;
+  }
 
   // Build and send TSP_RFA response
-  const { sealed, replyDigest } = buildRfa({
-    localDid: serverIdentity.realDid,
-    remoteDid: realDid,
-    localDidDocument: serverIdentity.didDocument,
-    rfiDigest: payload.digest!,
-    signingSecretKey: serverIdentity.signingSecretKey,
+  const { sealed, replyDigest } = await buildRfa({
+    remoteVid: senderVid,
+    remoteDocument: senderDidDocument,
+    rfiDigest,
   });
 
   await transport.send(sealed, fromAddr);
   console.log(`[tsp-bridge] → TSP_RFA sent to ${realDid.slice(0, 24)}...`);
 
   // Store the RFA reply digest
-  await store.setRfaReplyDigest(serverIdentity.realDid, realDid, replyDigest);
+  await store.setRfaReplyDigest(serverIdentity.realDid, realDid, replyDigest.bytes);
 
   // Confirm bidirectional
   await store.confirmBidirectional({
     localDid: serverIdentity.realDid,
     remoteDid: realDid,
     remoteTransport: fromAddr,
-    rfaReplyDigest: replyDigest,
+    rfaReplyDigest: replyDigest.bytes,
   });
 
   console.log(`[tsp-bridge] ✓ bidirectional relationship established with ${realDid.slice(0, 24)}...`);
@@ -298,6 +427,8 @@ async function processRfa(
   senderDidDocument: DidDocument,
   /** Sender VID from the signature-verified envelope (the digest covers this). */
   senderVid: Vid,
+  /** The VID the payload's OWN sender field carried (real VID, or NULL). */
+  payloadVidSender: Vid | null,
   /** Receiver VID from the signature-verified envelope (the addressee check). */
   receiverVid: Vid | null,
 ): Promise<void> {
@@ -316,7 +447,8 @@ async function processRfa(
   // checkable from the accept alone.
   const rfaCheck = verifyRfaDigests({
     vidSender: senderVid,
-    localDid: serverIdentity.realDid,
+    localDid: wireVid(),
+    payloadVidSender,
     digest: payload.digest,
     replyDigest: payload.replyDigest,
     receiverVid,
@@ -347,7 +479,7 @@ async function processRfa(
     localDid: serverIdentity.realDid,
     remoteDid: realDid,
     remoteTransport: fromAddr,
-    rfaReplyDigest: payload.replyDigest!,
+    rfaReplyDigest: payload.replyDigest?.bytes,
   });
 
   console.log(`[tsp-bridge] ✓ bidirectional relationship confirmed with ${realDid.slice(0, 24)}...`);
@@ -360,26 +492,89 @@ async function processRfa(
 async function sendTspGenResponse(
   transport: Libp2pTransport,
   fromAddr: TransportAddress,
-  remoteDid: Vid,
+  remoteVid: Vid,
   responseMsg: { protocol: string; correlationId?: string; payload: unknown },
+  /** The peer's document, for the sealing target. Omitted ⇒ signed-only. */
+  remoteDocument?: DidDocument,
 ): Promise<void> {
   if (!serverIdentity) {
     console.warn('[tsp-bridge] sendTspGenResponse: no serverIdentity, dropping response');
     return;
   }
 
-  console.log(`[tsp-bridge] → sending TSP_GEN response: ${responseMsg.protocol} to ${remoteDid.slice(0, 12)}... at peerId=${fromAddr.peerId.slice(0, 12)}...`);
+  console.log(`[tsp-bridge] → sending TSP_GEN response: ${responseMsg.protocol} to ${remoteVid.slice(0, 12)}... at peerId=${fromAddr.peerId.slice(0, 12)}...`);
   const responseBytes = encodeProtocolMessage(responseMsg);
-  const sealed = tspSeal({
-    vidSender: serverIdentity.realDid,
-    vidReceiver: remoteDid,
+  const sealed = await tspSeal({
+    vidSender: wireVid(),
+    vidReceiver: remoteVid,
     payload: { type: 'TSP_GEN', body: responseBytes },
     signingSecretKey: serverIdentity.signingSecretKey,
+    // Requests arrive sealed, so replies are sealed too: a protocol response can
+    // carry credential material, and §6.4 treats TSP_GEN as confidential whenever
+    // the relationship has keys.
+    seal: remoteDocument ? sealTargetFor(remoteDocument) : undefined,
   });
 
   console.log(`[tsp-bridge] → sealed response: sealedBytes=${sealed.length}`);
   await transport.send(sealed, fromAddr);
   console.log(`[tsp-bridge] ✓ TSP_GEN response sent: ${responseMsg.protocol}`);
+}
+
+// ---------------------------------------------------------------------------
+// Process TSP_RFD — a decline, or the cancellation of a relationship
+// ---------------------------------------------------------------------------
+
+/**
+ * Act on a `TSP_RFD` (`XRFD`), but only when its digest is one we can place.
+ *
+ * An `XRFD` carries the digest of the message it declines, so it is actionable
+ * in two cases and meaningless in every other:
+ *
+ * - it matches the invite we accepted → the peer withdrew it before/while we
+ *   answered;
+ * - it matches the accept we sent → the peer is cancelling the relationship.
+ *
+ * Both end with the relationship gone. An unmatched digest is dropped: acting on
+ * it would let any peer delete a relationship by naming a random digest. The
+ * server never initiates, so it sends no echo — the initiating agent owns the
+ * correlation and this side's silence is what terminates the exchange.
+ */
+async function processRfd(
+  db: DataSource,
+  payload: TspRfdPayload,
+  senderRealDid: string,
+): Promise<void> {
+  if (!serverIdentity) return;
+
+  const store = new DsRelationshipStore(db, new DsIdentityResolver(db));
+  const record = await store.get(serverIdentity.realDid, senderRealDid);
+  const hex = Buffer.from(payload.digest.bytes.subarray(0, 8)).toString('hex');
+  const short = senderRealDid.slice(0, 24);
+
+  if (!record) {
+    console.log(`[tsp-bridge] ← XRFD from ${short}... ignored — no relationship to cancel (${hex})`);
+    return;
+  }
+
+  const matches = (known: Uint8Array | undefined): boolean =>
+    !!known && Buffer.from(known).equals(Buffer.from(payload.digest.bytes));
+
+  if (matches(record.rfiDigest)) {
+    console.log(`[tsp-bridge] ← XRFD from ${short}...: invite withdrawn (${hex}) — relationship dropped`);
+    await store.deleteRecord(serverIdentity.realDid, senderRealDid);
+    return;
+  }
+
+  if (matches(record.rfaReplyDigest)) {
+    console.log(`[tsp-bridge] ← XRFD from ${short}...: relationship cancelled (${hex}) — record dropped`);
+    await store.deleteRecord(serverIdentity.realDid, senderRealDid);
+    return;
+  }
+
+  console.log(
+    `[tsp-bridge] ← XRFD from ${short}... with an unknown digest (${hex}) — ignored ` +
+    '(would let any peer delete a relationship)',
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -540,6 +735,222 @@ async function routeProtocolMessage(
  * @param inboundTx The DEDUPED inbound 2PC entry point for routing
  *   tx_* messages to registered participants.
  */
+/**
+ * Resolve the DID document named by an envelope's `VID_sndr`.
+ *
+ * TSP 1.0 carries the sender's identity in the VID slot, so the receiver must
+ * turn that VID into keys before it can verify anything — and it must do so
+ * WITHOUT trusting the frame:
+ *
+ * 1. A long-form `did:peer:4` is self-certifying: decode it offline and check
+ *    that the hash commits to the document we decoded (`verifyDidPeer4`).
+ *    This is the path every agent uses (see `deriveContactDid`).
+ * 2. Anything else (`did:scid:vh`, a short-form peer4) is only known if we
+ *    already hold its document — take it from `did_documents`.
+ *
+ * There is deliberately no network fallback: resolving a VID by calling out to
+ * the peer that sent the frame would let that peer nominate its own keys.
+ */
+async function resolveSenderDocument(
+  db: DataSource,
+  vid: Vid,
+): Promise<DidDocument | undefined> {
+  if (isLongFormPeer4(vid)) {
+    try {
+      const document = resolveDidPeer4(vid);
+      if (!(await verifyDidPeer4(vid))) {
+        console.warn(
+          `[tsp-bridge] sender VID ${vid.slice(0, 24)}... does not hash to its own document — dropping`,
+        );
+        return undefined;
+      }
+      return document;
+    } catch (err) {
+      console.warn(
+        `[tsp-bridge] cannot decode sender VID ${vid.slice(0, 24)}...: ${(err as Error)?.message ?? err}`,
+      );
+      return undefined;
+    }
+  }
+
+  const row = await didDocumentsRepo.findByRealDid(db, vid);
+  if (!row?.documentJson) {
+    console.warn(
+      `[tsp-bridge] sender VID ${vid.slice(0, 24)}... is not a peer4 DID and its document is not ` +
+      'stored — dropping (cannot verify a signature without a key)',
+    );
+    return undefined;
+  }
+  return JSON.parse(row.documentJson) as DidDocument;
+}
+
+/** A frame whose signature has been verified and whose payload is decrypted. */
+interface OpenedInbound {
+  envelope: TspEnvelope;
+  /** The sender's document, resolved from `VID_sndr`. */
+  senderDocument: DidDocument;
+  /** The sender's authoritative identity DID (the document's `id`). */
+  senderRealDid: string;
+}
+
+/**
+ * Verify and decrypt one inbound frame.
+ *
+ * Returns `undefined` — after logging the reason — for any frame we must not act
+ * on. `TspDecryptError` is distinguished from a signature/parse failure so an
+ * operator can tell "wrong keys" from "forged".
+ */
+async function openInbound(
+  db: DataSource,
+  message: Uint8Array,
+  peek: PeekedEnvelope,
+): Promise<OpenedInbound | undefined> {
+  const senderDocument = await resolveSenderDocument(db, peek.vidSender);
+  if (!senderDocument) return undefined;
+
+  let senderPublicKey: Uint8Array;
+  try {
+    senderPublicKey = extractEd25519PublicKey(senderDocument);
+  } catch {
+    console.warn('[tsp-bridge] cannot extract an Ed25519 key from the sender document — dropping');
+    return undefined;
+  }
+
+  const senderRealDid = senderDocument.id!;
+
+  // Only offer decryption keys when the frame IS confidential, and hint the KEM
+  // this server's stored view of the peer says was used — the AEAD decides, so
+  // the hint only affects the order of the two attempts.
+  let decryption;
+  if (peek.confidential) {
+    const store = new DsRelationshipStore(db, new DsIdentityResolver(db));
+    const relRecord = await store.get(serverIdentity!.realDid, senderRealDid);
+    decryption = decryptionKeysFor(!!relRecord?.remoteHybridKemKey);
+  }
+
+  try {
+    const envelope = await tspOpen({ message, senderPublicKey, decryption });
+    return { envelope, senderDocument, senderRealDid };
+  } catch (err) {
+    if ((err as Error)?.name === 'TspDecryptError') {
+      console.warn(
+        `[tsp-bridge] cannot OPEN ${peek.payloadType ?? 'confidential payload'} from ` +
+        `${peek.vidSender.slice(0, 24)}... — no KEM of ours matches the sender's ` +
+        `(this server holds #key-kem: ${!!serverIdentity?.hybridKemKeyPair}): ${(err as Error)?.message ?? err}`,
+      );
+    } else {
+      console.warn(
+        `[tsp-bridge] REJECT ${peek.payloadType ?? 'envelope'} from ${peek.vidSender.slice(0, 24)}... — ` +
+        `signature/parse failure: ${(err as Error)?.message ?? err}`,
+      );
+    }
+    return undefined;
+  }
+}
+
+/**
+ * Handle one CESR TSP frame: resolve → verify → open → dispatch.
+ *
+ * Dispatch is on the payload type found INSIDE the verified envelope, never on
+ * the type `peekEnvelope` reported. A confidential frame's cleartext has no type
+ * at all, so a peek-based dispatch routes every sealed control message down the
+ * wrong path (that is how sealed `XRFD`s used to become silent no-ops).
+ */
+async function dispatchInbound(
+  db: DataSource,
+  transport: Libp2pTransport,
+  message: Uint8Array,
+  peek: PeekedEnvelope,
+  fromAddr: TransportAddress,
+  onInboundResponse?: (body: Uint8Array) => boolean,
+  inboundTx?: InboundTxRouter,
+): Promise<void> {
+  if (!serverIdentity) return;
+
+  const opened = await openInbound(db, message, peek);
+  if (!opened) return;
+
+  const { envelope, senderDocument, senderRealDid } = opened;
+  const senderVid = envelope.vidSender;
+  const payload = envelope.payload;
+
+  // Addressee check (§6.4): a message sealed to someone else is not ours to act
+  // on. Compared against BOTH of our VIDs — the contact VID agents address, and
+  // the raw identity DID that same-host callers still use.
+  if (envelope.vidReceiver !== null && !localVids().includes(envelope.vidReceiver)) {
+    console.warn(
+      `[tsp-bridge] ${payload.type} addressed to ${envelope.vidReceiver.slice(0, 24)}... ` +
+      `— not us (ours: ${wireVid().slice(0, 24)}...) — dropping`,
+    );
+    return;
+  }
+
+  // Record the sender's live libp2p endpoint, now that its identity is verified.
+  // Idempotent, and it never creates an identity: the handshake below does that.
+  if (fromAddr?.peerId) {
+    try {
+      const resolved = await new DsIdentityResolver(db).resolveRemoteIdentity({
+        did: senderRealDid,
+        method: senderRealDid.startsWith('did:scid:vh:') ? 'did:scid:vh' : 'did:peer:4',
+        isPrimary: false,
+        recordedByNode: 'tsp-bridge',
+        peerId: fromAddr.peerId,
+        createIfMissing: false,
+      });
+      if (resolved) {
+        console.log(
+          `[tsp-bridge] recorded endpoint ${fromAddr.peerId.slice(0, 12)}… → ${senderRealDid.slice(0, 24)}…`,
+        );
+      }
+    } catch (err) {
+      console.warn('[tsp-bridge] failed to record sender endpoint:', (err as Error)?.message ?? err);
+    }
+  }
+
+  switch (payload.type) {
+    case 'TSP_RFI':
+      await processRfi(
+        db, transport, payload, fromAddr, senderDocument,
+        senderVid, envelope.payloadVidSender, envelope.vidReceiver,
+      );
+      return;
+
+    case 'TSP_RFA':
+      await processRfa(
+        db, payload, fromAddr, senderDocument,
+        senderVid, envelope.payloadVidSender, envelope.vidReceiver,
+      );
+      return;
+
+    case 'TSP_PAD':
+      // Carries nothing by design (traffic shaping): always a no-op.
+      return;
+
+    case 'TSP_RFD':
+      await processRfd(db, payload, senderRealDid);
+      return;
+
+    case 'TSP_GEN':
+    case 'TSP_CTL': {
+      const innerBody = payload.body;
+      if (!innerBody || innerBody.length === 0) {
+        console.warn(`[tsp-bridge] ${payload.type} from ${senderVid.slice(0, 12)}...: empty body — dropping`);
+        return;
+      }
+
+      // An answer to something this process asked for is consumed by the caller
+      // that asked, before protocol routing gets a chance to misinterpret it.
+      if (onInboundResponse?.(innerBody)) {
+        console.log('[tsp-bridge] ← TSP_GEN response matched pending correlationId — consumed by adapter');
+        return;
+      }
+
+      await routeProtocolMessage(db, transport, fromAddr, innerBody, senderVid, inboundTx);
+      return;
+    }
+  }
+}
+
 export async function startTspBridge(
   db: DataSource,
   node: Libp2p,
@@ -556,6 +967,23 @@ export async function startTspBridge(
   if (identity) {
     serverIdentity = identity;
     console.log(`[tsp-bridge] server identity loaded: ${identity.realDid.slice(0, 30)}...`);
+
+    // Derive the wire VID (see `serverContactDid`). Best-effort: on failure we
+    // fall back to `realDid`, which keeps same-host agents working and makes the
+    // failure visible in the handshake log rather than silent.
+    try {
+      const derived = await deriveContactDid({
+        did: identity.realDid,
+        didDocument: identity.didDocument,
+      });
+      serverContactDid = derived.did;
+      console.log(`[tsp-bridge] contact VID: ${derived.did.slice(0, 48)}...`);
+    } catch (err) {
+      console.error(
+        '[tsp-bridge] could not derive a contact VID — falling back to the raw DID, ' +
+        `remote agents will not be able to address this server: ${(err as Error)?.message ?? err}`,
+      );
+    }
   } else {
     console.warn('[tsp-bridge] no server identity provided — RFI/RFA handshake disabled');
   }
@@ -587,205 +1015,31 @@ export async function startTspBridge(
       try {
         const peek = peekEnvelope(message);
         isCesrEnvelope = true;
-        console.log(`[tsp-bridge] peekEnvelope: type=${peek.payloadType} vidSender=${peek.vidSender.slice(0, 12)}...`);
+        console.log(`[tsp-bridge] peekEnvelope: type=${peek.payloadType ?? '(confidential)'} vidSender=${peek.vidSender.slice(0, 12)}...`);
 
-        // Record the sender's live libp2p endpoint on EVERY inbound message.
-        // The RFI/RFA handshake records it too, but TSP_GEN from an
-        // already-established relationship needs it as well — otherwise the
-        // sender's identity stays endpoint-less and createVtc rejects it as a
-        // "TSP-bridge fake". Idempotent (upsertPeerEndpoint is guarded).
+        // Resolve → verify → decrypt → dispatch, all inside dispatchInbound().
         //
-        // `createIfMissing: false`: `peek.vidSender` comes from peekEnvelope(),
-        // which only PARSES the envelope — the signature is verified later, and
-        // for TSP_GEN it may never be verified at all. Materializing an identity
-        // from that value let any sender mint an orphan identity row keyed by
-        // whatever it put in the VID field. An unknown sender is skipped here;
-        // the handshake (which verifies first, then passes the document's id)
-        // still creates first-contact identities.
-        if (fromAddr?.peerId) {
-          try {
-            const resolver = new DsIdentityResolver(db);
-            const resolved = await resolver.resolveRemoteIdentity({
-              did: peek.vidSender,
-              method: peek.vidSender.startsWith('did:scid:vh:') ? 'did:scid:vh' : 'did:peer:4',
-              isPrimary: false,
-              recordedByNode: 'tsp-bridge',
-              peerId: fromAddr.peerId,
-              createIfMissing: false,
-            });
-            if (resolved) {
-              console.log(`[tsp-bridge] recorded endpoint ${fromAddr.peerId.slice(0, 12)}… → ${peek.vidSender.slice(0, 24)}…`);
-            } else {
-              console.log(
-                `[tsp-bridge] sender ${peek.vidSender.slice(0, 24)}… is not a known identity — ` +
-                `not recording an endpoint for an unverified VID`,
-              );
-            }
-          } catch (err) {
-            console.warn('[tsp-bridge] failed to record sender endpoint:', (err as Error)?.message ?? err);
-          }
-        }
+        // The peek above only tells us the frame IS a CESR TSP envelope (so a
+        // failure later must drop the frame rather than fall through to the JSON
+        // path). It deliberately does NOT drive dispatch: a confidential payload
+        // carries no type until it is opened, and every control message here
+        // (RFI/RFA/RFD) is sealed, so the type that matters is the one inside the
+        // verified envelope.
+        await dispatchInbound(db, transport, message, peek, fromAddr, onInboundResponse, inboundTx);
+        return;
 
-        if (peek.payloadType === 'TSP_RFI' && peek.didDocument) {
-          let senderPublicKey: Uint8Array;
-          try {
-            senderPublicKey = extractEd25519PublicKey(peek.didDocument);
-          } catch {
-            console.warn('[tsp-bridge] TSP_RFI: cannot extract Ed25519 key from DID document');
-            return;
-          }
+        // ── Handshake + protocol messages ───────────────────────────────
+        //
+        // There is deliberately nothing left here: dispatchInbound() owns the
+        // RFI/RFA/RFD/PAD/GEN/CTL paths. Keeping a second, peek-driven copy was
+        // how this handler drifted from the agent's — it verified a document the
+        // envelope no longer carries, dispatched sealed frames by their ciphertext
+        // prefix, and answered invites the spec says must be refused.
 
-          let envelope: ReturnType<typeof tspOpen>;
-          try {
-            envelope = tspOpen({ message, senderPublicKey });
-          } catch (err) {
-            console.warn('[tsp-bridge] TSP_RFI: tspOpen failed:', (err as Error)?.message ?? err);
-            return;
-          }
-
-          // The inline document is where the sender's signing key came from; the
-          // envelope's sender VID is what the relationship is recorded against.
-          // They must name the same identity — see verifySenderDocumentBinding().
-          const rfiBinding = verifySenderDocumentBinding({
-            vidSender: envelope.vidSender,
-            document: peek.didDocument,
-          });
-          if (!rfiBinding.ok) {
-            const declinedDigest = envelope.payload.type === 'TSP_RFI'
-              ? envelope.payload.digest
-              : undefined;
-            console.error(
-              `[tsp-bridge] TSP_RFI: REJECT ${rfiBinding.reason} (${rfiBinding.detail}) ` +
-              `→ declining with XRFD`,
-            );
-            await sendRfd(transport, fromAddr, envelope.vidSender, declinedDigest);
-            return;
-          }
-
-          await processRfi(
-            db, transport,
-            envelope.payload as TspRfiPayload,
-            fromAddr,
-            peek.didDocument,
-            envelope.vidSender,
-            envelope.vidReceiver,
-          );
-          return;
-        }
-
-        if (peek.payloadType === 'TSP_RFA' && peek.didDocument) {
-          let senderPublicKey: Uint8Array;
-          try {
-            senderPublicKey = extractEd25519PublicKey(peek.didDocument);
-          } catch {
-            console.warn('[tsp-bridge] TSP_RFA: cannot extract Ed25519 key from DID document');
-            return;
-          }
-
-          let envelope: ReturnType<typeof tspOpen>;
-          try {
-            envelope = tspOpen({ message, senderPublicKey });
-          } catch (err) {
-            console.warn('[tsp-bridge] TSP_RFA: tspOpen failed:', (err as Error)?.message ?? err);
-            return;
-          }
-
-          // Same binding requirement as the RFI path (see above).
-          const rfaBinding = verifySenderDocumentBinding({
-            vidSender: envelope.vidSender,
-            document: peek.didDocument,
-          });
-          if (!rfaBinding.ok) {
-            console.error(
-              `[tsp-bridge] TSP_RFA: REJECT ${rfaBinding.reason} (${rfaBinding.detail}) ` +
-              `— accept ignored, relationship NOT confirmed`,
-            );
-            return;
-          }
-
-          await processRfa(
-            db,
-            envelope.payload as TspRfaPayload,
-            fromAddr,
-            peek.didDocument,
-            envelope.vidSender,
-            envelope.vidReceiver,
-          );
-          return;
-        }
-
-        // ── TSP_GEN / TSP_GEN_CONFIDENTIAL: protocol messages ──────────
-        if (peek.payloadType === 'TSP_GEN' || peek.payloadType === 'TSP_GEN_CONFIDENTIAL') {
-          // Look up the sender's Ed25519 public key from the relationship store
-          const resolver = new DsIdentityResolver(db);
-          const store = new DsRelationshipStore(db, resolver);
-          const relRecord = await store.get(serverIdentity.realDid, peek.vidSender);
-          if (!relRecord || !relRecord.remoteEd25519Key) {
-            console.warn(`[tsp-bridge] TSP_GEN from ${peek.vidSender.slice(0, 12)}...: no relationship or missing Ed25519 key — dropping`);
-            return;
-          }
-
-          // ── Recover the INNER BODY, per payload type ──────────────────
-          //
-          // A confidential payload is NOT a payload with a `body`: it is a single
-          // HPKE-Base cipher (enc || ciphertext), so reading `.body` off it yields
-          // undefined and the server would route nothing while looking successful.
-          // It has to be opened with the same rule the agent uses — see
-          // openConfidentialBody() — which is why the server needs an X25519 pair
-          // and, when it publishes #key-kem, its MLKEM768-X25519 pair.
-          let innerBody: Uint8Array | undefined;
-          if (peek.payloadType === 'TSP_GEN_CONFIDENTIAL') {
-            const opened = await openConfidentialBody({
-              message,
-              senderPublicKey: relRecord.remoteEd25519Key,
-              vidSender: peek.vidSender,
-              vidReceiver: serverIdentity.realDid,
-              agreementKeyPair: serverIdentity.agreementKeyPair,
-              hybridKemKeyPair: serverIdentity.hybridKemKeyPair,
-              expectHybrid: !!relRecord.remoteHybridKemKey,
-            });
-            if (!opened) {
-              console.warn(
-                `[tsp-bridge] TSP_GEN_CONFIDENTIAL from ${peek.vidSender.slice(0, 12)}...: could not open ` +
-                `with either KEM (peer publishes #key-kem: ${!!relRecord.remoteHybridKemKey}; ` +
-                `this server holds #key-kem: ${!!serverIdentity.hybridKemKeyPair}) — dropping`,
-              );
-              return;
-            }
-            innerBody = opened.plaintext;
-            console.log(`[tsp-bridge] ← TSP_GEN_CONFIDENTIAL from ${peek.vidSender.slice(0, 12)}... opened with the ${opened.used} KEM bodyLen=${innerBody.length}`);
-          } else {
-            let envelope: ReturnType<typeof tspOpen>;
-            try {
-              envelope = tspOpen({ message, senderPublicKey: relRecord.remoteEd25519Key });
-            } catch (err) {
-              console.warn(
-                '[tsp-bridge] TSP_GEN: tspOpen failed:',
-                (err as Error)?.message ?? err,
-                `storedEd25519=${Buffer.from(relRecord.remoteEd25519Key).toString('hex')}`,
-                `vidSender=${peek.vidSender}`,
-              );
-              return;
-            }
-            innerBody = (envelope.payload as { type: string; body: Uint8Array }).body;
-            console.log(`[tsp-bridge] ← TSP_GEN from ${peek.vidSender.slice(0, 12)}... bodyLen=${innerBody.length}`);
-          }
-
-          if (!innerBody || innerBody.length === 0) {
-            console.warn(`[tsp-bridge] TSP_GEN from ${peek.vidSender.slice(0, 12)}...: empty body — dropping`);
-            return;
-          }
-
-          // ── Check for pending correlationId match FIRST ───────────────
-          if (onInboundResponse?.(innerBody)) {
-            console.log(`[tsp-bridge] ← TSP_GEN response matched pending correlationId — consumed by adapter`);
-            return;
-          }
-
-          // Route the inner body through the transaction coordinator
-          await routeProtocolMessage(db, transport, fromAddr, innerBody, peek.vidSender, inboundTx);
-          return;
-        }
+        // (TSP_GEN / TSP_CTL are dispatched by dispatchInbound() too. The body it
+        // routes is the DECRYPTED one: a confidential payload's cleartext is the
+        // whole payload, not a `body` field, which is why reading `.body` off the
+        // peeked envelope could never have worked for sealed traffic.)
       } catch (err) {
         if (isCesrEnvelope) {
           // The envelope PARSED, so the failure is DOWNSTREAM of framing — a DB or

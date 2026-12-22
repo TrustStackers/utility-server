@@ -32,6 +32,7 @@ import { DidManager } from '@p2p-trust-stack/core/services/did-manager.js';
 import { buildVtcInvite } from '@p2p-trust-stack/core/relationship/vtc-invite.js';
 import { cesrEncode, CESR_CODES } from '@p2p-trust-stack/core/crypto/cesr.js';
 import { getServerNodeInfo } from '../services/server-node-info.js';
+import { getServerContactDid } from '../node/tsp-bridge.js';
 import { tryEnqueueFanout } from '../services/exchange-runtime.js';
 import { getNamespaceConfig } from '../services/namespace-service.js';
 import { driveCeremony } from '@p2p-trust-stack/core/services/trust-tasks/driver.js';
@@ -260,6 +261,8 @@ export class VtcCreationParticipant implements Participant {
       const inviteArtifact = buildVtcInvite({
         communityDid,
         serverDid: nodeInfo?.did ?? null,
+        // Addresses the invitee's RFI to THIS server's self-resolving VID.
+        contactDid: getServerContactDid(),
         vid,
         peerId,
         multiaddrs,

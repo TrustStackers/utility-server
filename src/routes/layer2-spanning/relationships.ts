@@ -16,6 +16,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 
 import { encodeOobi, decodeOobi } from '@p2p-trust-stack/core/relationship/oobi.js';
 import { maybeSignOobi } from '@p2p-trust-stack/core/relationship/oobi-signer.js';
+import { deriveContactDid } from '@p2p-trust-stack/core/relationship/contact-did.js';
 import { RelationshipManager } from '@p2p-trust-stack/core/relationship/manager.js';
 import type { RelationshipStore } from '@p2p-trust-stack/core/relationship/store.js';
 import { Libp2pTransport } from '@p2p-trust-stack/core/transport/libp2p-transport.js';
@@ -135,11 +136,32 @@ export function registerRelationshipRoutes(
       const peerId = node.peerId.toString();
       const multiaddrs = node.getMultiaddrs().map((a) => a.toString());
 
+      // The self-resolving contact VID (TSP 1.0): a long-form did:peer:4 built
+      // from this identity's own keys. Without it an invitee receives a
+      // did:scid:vh it cannot resolve, and TSP 1.0 gives it no inline
+      // document to fall back on — the RFI would be addressed to a VID nobody
+      // can turn into keys. Derived (not looked up) so it always matches the
+      // document this server is publishing right now.
+      let contactDid: string;
+      try {
+        contactDid = (
+          await deriveContactDid({
+            did: identity.did ?? identity.uuid,
+            didDocument: JSON.parse(primaryDoc.documentJson) as DidDocument,
+          })
+        ).did;
+      } catch (err) {
+        return reply.code(500).send({
+          error: { message: `failed to derive a contact VID: ${(err as Error).message}` },
+        });
+      }
+
       const oobiPayload = {
         cesrVid: vid,
         peerId,
         multiaddrs,
         did: identity.did ?? identity.uuid,
+        contactDid,
       };
       // Signed ONLY when this server is the authority for that identity's DID
       // (H2): the signature is verified against the ML-DSA key published in the
@@ -148,7 +170,7 @@ export function registerRelationshipRoutes(
       const signedPayload = maybeSignOobi(oobiPayload);
       const oobi = encodeOobi(signedPayload);
       return reply.code(200).send({
-        oobi, vid, peerId, multiaddrs,
+        oobi, vid, peerId, multiaddrs, contactDid,
         signed: !!signedPayload.mlDsa65Signature,
       });
     },

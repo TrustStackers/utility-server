@@ -24,7 +24,8 @@ import {
   encodeProtocolMessage,
   decodeProtocolMessage,
 } from '@p2p-trust-stack/core/tsp-handlers/types.js';
-import { tspSeal } from '@p2p-trust-stack/core/tsp/v3/message.js';
+import { tspSeal } from '@p2p-trust-stack/core/tsp/wire/message.js';
+import { getServerContactDid, sealingTargetForVid } from '../node/tsp-bridge.js';
 import type { TspRequestFn } from '@p2p-trust-stack/core/tx/tsp-participant-transport.js';
 
 interface PendingRequest {
@@ -130,12 +131,20 @@ export function createServerTspRequestFn(
     const msg = { protocol, correlationId, payload };
     const body = encodeProtocolMessage(msg);
 
-    // Wrap in TSP_GEN CESR envelope using the VID as vidReceiver
-    const sealed = tspSeal({
-      vidSender: serverDid,
+    // Wrap in a TSP_GEN envelope addressed to the peer's VID.
+    //
+    // TSP 1.0 changed two things here. `VID_sndr` must be the VID this server is
+    // ADDRESSABLE by — its contact VID, a did:peer:4 derived from its own keys —
+    // because the receiver resolves that slot to verify the signature and it is
+    // covered by the AEAD's AAD. And the frame is sealed to the recipient's KEM
+    // whenever that VID resolves to a document we can read; when it does not, the
+    // frame goes out signed-only rather than addressed to a key we guessed.
+    const sealed = await tspSeal({
+      vidSender: getServerContactDid() ?? serverDid,
       vidReceiver,
       payload: { type: 'TSP_GEN', body },
       signingSecretKey,
+      seal: sealingTargetForVid(vidReceiver),
     });
 
     const promise = new Promise<{ protocol: string; correlationId?: string; payload: unknown }>((resolve, reject) => {
