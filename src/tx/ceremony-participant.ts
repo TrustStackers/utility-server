@@ -32,6 +32,30 @@ import type { VtcKind, CreateVtcResult } from '../services/vtc.js';
 import * as identitiesRepo from '@p2p-trust-stack/core/db/repositories/identities-repo.js';
 import { tryEnqueueFanout } from '../services/exchange-runtime.js';
 import { enqueueFoundingAdminVmcFanout } from '../services/vtc-push-data.js';
+
+/**
+ * Follow a superseded identity to its current replacement.
+ *
+ * A verified identity push that moves a peer's CONTACT VID onto the real-DID
+ * identity records `identities.superseded_by` on the stale relationship-created
+ * row. A community ceremony that names that stale admin UUID must resolve to
+ * the live identity, or the peer never sees its invitation (it queries with its
+ * own real-DID UUID, which never matches the stale one in `adminUuids`).
+ */
+async function resolveCurrentIdentityUuid(db: DataSource, uuid: string): Promise<string> {
+  let current = uuid;
+  const seen = new Set<string>([uuid]);
+  for (let i = 0; i < 8; i++) {
+    const row = await db.get<{ superseded_by: string | null }>(
+      'SELECT superseded_by FROM identities WHERE uuid = ?',
+      current,
+    );
+    if (!row?.superseded_by || seen.has(row.superseded_by)) break;
+    current = row.superseded_by;
+    seen.add(current);
+  }
+  return current;
+}
 import type { MembershipRow } from '@p2p-trust-stack/core/db/repositories/memberships-repo.js';
 import {
   VTC_ESTABLISH_TYPE, MEMBERSHIP_VMC_TYPE, ONBOARDING_VMC_TYPE, INVITATION_VIC_TYPE,
@@ -326,16 +350,19 @@ export class CeremonyCoordinatorParticipant implements Participant {
     if (op === 'ceremony_pending_for') {
       const p = params as unknown as { adminUuid?: string };
       if (!p?.adminUuid) return { error: 'adminUuid required' };
+      // Resolve through any superseded (stale contact-VID) identity to the
+      // requester's current identity before matching against proposal admins.
+      const requesterUuid = await resolveCurrentIdentityUuid(this.appDb, p.adminUuid);
       const pending = await this.store.listPending();
       const out: Array<Record<string, unknown>> = [];
       for (const prop of pending) {
-        const isAdmin = (prop.adminUuids ?? []).includes(p.adminUuid)
-          || prop.proposerUuid === p.adminUuid;
+        const isAdmin = (prop.adminUuids ?? []).includes(requesterUuid)
+          || prop.proposerUuid === requesterUuid;
         if (!isAdmin) continue;
         const approvals = await this.store.getApprovals(prop.proposalId);
         // Already co-signed by this admin? Then it no longer needs THEIR signature
         // (the ceremony may still be waiting on other admins).
-        if (approvals.some((a) => a.approverDid === p.adminUuid)) continue;
+        if (approvals.some((a) => a.approverDid === requesterUuid)) continue;
         out.push({
           ceremonyId: prop.proposalId,
           name: prop.name,
@@ -371,6 +398,14 @@ export class CeremonyCoordinatorParticipant implements Participant {
     const now = Date.now();
     const expiresAt = now + 7 * 24 * 60 * 60 * 1000;
 
+    // Resolve stale (superseded) admin/proposer UUIDs to the current identities,
+    // so the stored proposal matches the peers' own UUIDs when they query for it
+    // (see resolveCurrentIdentityUuid).
+    const adminUuids = await Promise.all(
+      (p.adminUuids ?? []).map((a) => resolveCurrentIdentityUuid(this.appDb, a)),
+    );
+    const proposerUuid = await resolveCurrentIdentityUuid(this.appDb, p.proposerUuid);
+
     // Reject if a ceremony with this ID already exists (idempotency guard)
     const existing = await this.store.getProposal(ceremonyId);
     if (existing) throw new Error(`ceremony ${ceremonyId.slice(0, 8)} already exists`);
@@ -379,9 +414,9 @@ export class CeremonyCoordinatorParticipant implements Participant {
       ceremonyId,
       name: p.name,
       kind: p.kind ?? 'vtc',
-      adminUuids: [...p.adminUuids].sort(),
+      adminUuids: [...adminUuids].sort(),
       threshold: p.threshold ?? 1,
-      proposerUuid: p.proposerUuid,
+      proposerUuid,
       parentCommunityUuid: p.parentCommunityUuid ?? null,
       expiresAt,
     });
@@ -390,20 +425,20 @@ export class CeremonyCoordinatorParticipant implements Participant {
 
     await this.store.createProposal({
       proposalId: ceremonyId,
-      proposerDid: p.proposerUuid,
+      proposerDid: proposerUuid,
       vtcDid: `did:p2pts:ceremony:${ceremonyId.slice(0, 12)}`,
       name: p.name,
       kind: p.kind ?? 'vtc',
-      adminDids: p.adminUuids,
+      adminDids: adminUuids,
       threshold: p.threshold ?? 1,
       expiresAt,
       proposalHash,
       parentCommunityDid: p.parentCommunityUuid ?? null,
-      proposerUuid: p.proposerUuid,
-      adminUuids: p.adminUuids,
+      proposerUuid,
+      adminUuids,
     });
 
-    console.log(`[ceremony-participant] began ${ceremonyId.slice(0, 8)}: '${p.name}' (${p.kind ?? 'vtc'}, admins=${p.adminUuids.length})`);
+    console.log(`[ceremony-participant] began ${ceremonyId.slice(0, 8)}: '${p.name}' (${p.kind ?? 'vtc'}, admins=${adminUuids.length})`);
 
     // Log the proposal as a Trust Task. The founding ceremony is ONE thread
     // (`threadId` = ceremonyId): its first documents are the proposal and the
