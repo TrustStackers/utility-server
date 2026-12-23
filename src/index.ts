@@ -28,9 +28,10 @@ import {
   SEED_PASSPHRASE_ENV,
 } from '@p2p-trust-stack/core/crypto/seed-at-rest.js';
 import { didToUuid } from '@p2p-trust-stack/core/db/uuid-helpers.js';
+import { deriveContactDid } from '@p2p-trust-stack/core/relationship/contact-did.js';
 import { startLibp2pNode } from './node/libp2p-node.js';
 import { ensureServerVta } from './node/vta.js';
-import { startTspBridge } from './node/tsp-bridge.js';
+import { startTspBridge, getServerContactDid } from './node/tsp-bridge.js';
 import { buildServer } from './server.js';
 import { buildResolverApp } from './resolver-app.js';
 import { onShutdownRequested } from './services/shutdown.js';
@@ -748,6 +749,33 @@ async function main(): Promise<void> {
       }
     } catch { /* best-effort — namespace may not be configured yet */ }
 
+    // The SELF-RESOLVING contact VID (TSP 1.0), advertised so an agent that
+    // discovers this server can actually address it: `realDid` is a
+    // did:scid:vh whose keys only THIS server can resolve, and TSP 1.0 puts no
+    // document inside a message, so without this every discovery-based join is
+    // unaddressable. Preferred from the running TSP bridge (the exact VID it
+    // signs with); derived here as a fallback so re-registrations and a
+    // reordered boot still advertise it.
+    let contactDid: string | undefined = getServerContactDid() ?? undefined;
+    if (!contactDid) {
+      try {
+        const primaryDoc = await didDocumentsRepo.findPrimaryForIdentity(ds, vta.identityUuid);
+        if (primaryDoc?.documentJson) {
+          contactDid = (
+            await deriveContactDid({
+              did: vta.realDid,
+              didDocument: JSON.parse(primaryDoc.documentJson) as DidDocument,
+            })
+          ).did;
+        }
+      } catch (err) {
+        console.warn(
+          '[utility-server] could not derive a contact VID — agents will discover this server ' +
+          `but be unable to address it: ${(err as Error)?.message ?? err}`,
+        );
+      }
+    }
+
     const result = await bootstrapClient.register(
       node,
       dialableAddrs,
@@ -764,6 +792,7 @@ async function main(): Promise<void> {
         ...(net ? { net } : {}),
         ...(vtnName ? { vtnName } : {}),
       },
+      contactDid,
     );
     console.log(
       `[utility-server] bootstrap registration OK — VTN ${net ?? '(unbound)'}` +

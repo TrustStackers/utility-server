@@ -42,6 +42,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 
 import { buildVtcInvite, parseVtcInvite } from '@p2p-trust-stack/core/relationship/vtc-invite.js';
 import { getServerNodeInfo } from '../../services/server-node-info.js';
+import { getServerContactDid } from '../../node/tsp-bridge.js';
 import { cesrEncode, CESR_CODES } from '@p2p-trust-stack/core/crypto/cesr.js';
 
 import * as identitiesRepo from '@p2p-trust-stack/core/db/repositories/identities-repo.js';
@@ -131,6 +132,9 @@ export function registerVtcInviteRoutes(
       const inviteArtifact = buildVtcInvite({
         communityDid,
         serverDid: getServerNodeInfo()?.did ?? null,
+        // The connection OOBI must name a VID an invitee can resolve offline
+        // (TSP 1.0 has no inline document), i.e. this server's contact VID.
+        contactDid: getServerContactDid(),
         vid,
         peerId,
         multiaddrs,

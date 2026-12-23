@@ -20,6 +20,7 @@ import {
   buildCleanPeer4FromDocument,
 } from '@p2p-trust-stack/core/relationship/key-extract.js';
 import type { DidDocument } from '@p2p-trust-stack/core/did/types.js';
+import { DIGEST_CODE_SHA256, type DigestCode } from '@p2p-trust-stack/core/tsp/fields.js';
 import type { TransportAddress } from '@p2p-trust-stack/core/transport/types.js';
 import type {
   RelationshipRecord,
@@ -399,6 +400,8 @@ export class DsRelationshipStore {
     didDocument?: DidDocument;
     remoteTransport: TransportAddress;
     rfiDigest?: Uint8Array;
+    /** Derivation code of `rfiDigest`; defaults to SHA-256 ('I'). */
+    rfiDigestCode?: DigestCode;
   }): Promise<void> {
     const local = await this.ensureLocalIdentity(params.localDid);
     const remote = await this.requireRemoteIdentity({
@@ -424,14 +427,15 @@ export class DsRelationshipStore {
       `INSERT INTO relationships
          (local_identity_uuid, remote_identity_uuid,
           local_did_document_uuid, remote_did_document_uuid,
-          direction, status, remote_transport, rfi_digest, uuid)
-       VALUES (?, ?, ?, ?, 'outbound', 'pending', ?, ?, gen_random_uuid())`,
+          direction, status, remote_transport, rfi_digest, rfi_digest_code, uuid)
+       VALUES (?, ?, ?, ?, 'outbound', 'pending', ?, ?, ?, gen_random_uuid())`,
       local.identityUuid,
       remote.identityUuid,
       local.didDocumentUuid,
       remote.didDocumentUuid,
       JSON.stringify(params.remoteTransport),
       params.rfiDigest ?? null,
+      params.rfiDigestCode ?? DIGEST_CODE_SHA256,
     );
   }
 
@@ -443,6 +447,8 @@ export class DsRelationshipStore {
     didDocument: DidDocument;
     remoteTransport: TransportAddress;
     rfiDigest?: Uint8Array;
+    /** Derivation code of the invite's digest (a peer may use `F`). */
+    rfiDigestCode?: DigestCode;
   }): Promise<'accepted' | 'rejected-lower-digest'> {
     const local = await this.ensureLocalIdentity(params.localDid);
     const remote = await this.requireRemoteIdentity({
@@ -452,30 +458,47 @@ export class DsRelationshipStore {
       isPrimary: false,
       recordedByNode: 'tsp-bridge',
     });
+    const digestCode = params.rfiDigestCode ?? DIGEST_CODE_SHA256;
 
-    const existing = await this.db.get<{ direction: string }>(
-      'SELECT direction FROM relationships WHERE local_identity_uuid = ? AND remote_identity_uuid = ?',
+    const existing = await this.db.get<{ direction: string; rfi_digest: Buffer | null }>(
+      'SELECT direction, rfi_digest FROM relationships WHERE local_identity_uuid = ? AND remote_identity_uuid = ?',
       local.identityUuid,
       remote.identityUuid,
     );
 
     if (existing && existing.direction === 'outbound') {
+      // Both ends invited each other. TSP 1.0 breaks the race by digest: the
+      // LOWER digest wins and the loser proceeds as the responder, so that both
+      // sides converge on one invite instead of each waiting for the other's
+      // accept. Mirrors RelationshipStore.compareDigests (unsigned byte order).
+      const ours = existing.rfi_digest ? new Uint8Array(existing.rfi_digest) : undefined;
+      const comparison = ours && params.rfiDigest
+        ? compareDigestBytes(ours, params.rfiDigest)
+        : 1;
+
+      if (comparison < 0) {
+        // Our invite wins: do not accept theirs, and do not answer it.
+        return 'rejected-lower-digest';
+      }
+
       await this.db.run(
         `UPDATE relationships SET direction = 'bidirectional', status = 'established',
-           remote_transport = ?, rfi_digest = COALESCE(rfi_digest, ?)
+           remote_transport = ?, rfi_digest = ?, rfi_digest_code = ?
          WHERE local_identity_uuid = ? AND remote_identity_uuid = ?`,
         JSON.stringify(params.remoteTransport),
         params.rfiDigest ?? null,
+        digestCode,
         local.identityUuid,
         remote.identityUuid,
       );
     } else if (existing) {
       await this.db.run(
         `UPDATE relationships SET direction = 'inbound', status = 'pending',
-           remote_transport = ?, rfi_digest = COALESCE(rfi_digest, ?)
+           remote_transport = ?, rfi_digest = ?, rfi_digest_code = ?
          WHERE local_identity_uuid = ? AND remote_identity_uuid = ?`,
         JSON.stringify(params.remoteTransport),
         params.rfiDigest ?? null,
+        digestCode,
         local.identityUuid,
         remote.identityUuid,
       );
@@ -484,14 +507,15 @@ export class DsRelationshipStore {
         `INSERT INTO relationships
            (local_identity_uuid, remote_identity_uuid,
             local_did_document_uuid, remote_did_document_uuid,
-            direction, status, remote_transport, rfi_digest, uuid)
-         VALUES (?, ?, ?, ?, 'inbound', 'pending', ?, ?, gen_random_uuid())`,
+            direction, status, remote_transport, rfi_digest, rfi_digest_code, uuid)
+         VALUES (?, ?, ?, ?, 'inbound', 'pending', ?, ?, ?, gen_random_uuid())`,
         local.identityUuid,
         remote.identityUuid,
         local.didDocumentUuid,
         remote.didDocumentUuid,
         JSON.stringify(params.remoteTransport),
         params.rfiDigest ?? null,
+        digestCode,
       );
     }
 
@@ -581,6 +605,25 @@ export class DsRelationshipStore {
     );
   }
 
+  /**
+   * Drop the relationship row (mirrors `RelationshipStore.deleteRecord`).
+   *
+   * Used when a peer sends an `XRFD` carrying the digest of the accept it is
+   * cancelling: the relationship is over on their side, so keeping a row here
+   * would leave this server addressing a peer that has already forgotten us.
+   */
+  async deleteRecord(localDid: string, remoteDid: string): Promise<void> {
+    const local = await this.resolver.lookupByDid(localDid);
+    const remote = await this.resolver.lookupByDid(remoteDid);
+    if (!local || !remote) return;
+
+    await this.db.run(
+      'DELETE FROM relationships WHERE local_identity_uuid = ? AND remote_identity_uuid = ?',
+      local.identityUuid,
+      remote.identityUuid,
+    );
+  }
+
   async get(localDid: string, remoteDid: string): Promise<RelationshipRecord | undefined> {
     const local = await this.resolver.lookupByDid(localDid);
     const remote = await this.resolver.lookupByDid(remoteDid);
@@ -590,12 +633,13 @@ export class DsRelationshipStore {
       uuid: string; direction: string; status: string;
       remote_transport: string | null;
       rfi_digest: Buffer | null; rfa_reply_digest: Buffer | null;
+      rfi_digest_code: string | null;
       remote_ed25519_key: Buffer | null; remote_x25519_key: Buffer | null;
       remote_hybrid_kem_key: Buffer | null;
       remote_ml_dsa_65_key: Buffer | null;
     }>(
       `SELECT r.uuid, r.direction, r.status, r.remote_transport,
-              r.rfi_digest, r.rfa_reply_digest,
+              r.rfi_digest, r.rfi_digest_code, r.rfa_reply_digest,
               ked.public_key AS remote_ed25519_key,
               kex.public_key AS remote_x25519_key,
               khyb.public_key AS remote_hybrid_kem_key,
@@ -647,6 +691,7 @@ export class DsRelationshipStore {
       direction: row.direction as RelationshipDirection,
       status: row.status as RelationshipStatus,
       rfiDigest: row.rfi_digest ? new Uint8Array(row.rfi_digest) : undefined,
+      rfiDigestCode: row.rfi_digest_code === 'F' ? 'F' : 'I',
       rfaReplyDigest: row.rfa_reply_digest ? new Uint8Array(row.rfa_reply_digest) : undefined,
       remoteEd25519Key: row.remote_ed25519_key ? new Uint8Array(row.remote_ed25519_key) : undefined,
       remoteX25519Key: row.remote_x25519_key ? new Uint8Array(row.remote_x25519_key) : undefined,
@@ -671,4 +716,21 @@ export class DsRelationshipStore {
     }
     return resolved;
   }
+}
+
+/**
+ * Order two relationship digests (unsigned, byte-wise, shorter-is-smaller).
+ *
+ * TSP 1.0 §7.2.2 breaks a crossing invite — both ends inviting each other — by
+ * keeping the LOWER digest. This is the same comparison as the SQLite
+ * `RelationshipStore.compareDigests`; it is duplicated here because that method
+ * is private to the other store class, and a divergence would leave one side
+ * waiting for an accept that the other deliberately never sends.
+ */
+function compareDigestBytes(a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
 }

@@ -40,7 +40,14 @@ export interface ResolverAppDeps {
  * around a DataSource and `inject()` against it without listening).
  */
 export function buildResolverApp(deps: ResolverAppDeps): FastifyInstance {
-  const app = Fastify({ logger: deps.logger ?? true });
+  const app = Fastify({
+    logger: deps.logger ?? true,
+    // DID resolution serves long-form `did:peer:4` DIDs (≈1–7 KB) in the path
+    // (`/1.0/identifiers/:did`). The default `maxParamLength` (100) answered
+    // 414 for them — 12 KB clears the longest and stays under Node's 16 KB
+    // request-line ceiling.
+    maxParamLength: 12_000,
+  });
 
   // Same JSON error envelope as the admin app, so a 404/500 looks familiar.
   registerErrorHandler(app);
